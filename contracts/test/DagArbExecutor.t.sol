@@ -1311,6 +1311,114 @@ contract DagArbExecutorTest {
         require(netProfit > 1e18, "CALLER_PROFIT_LOW");
         require(usdt.balanceOf(address(executor)) == execBalBefore + netProfit, "CALLER_RETAIN_ERR");
     }
+
+    function _mkFundedV2Pair(address tA, address tB, uint112 rA, uint112 rB)
+        internal
+        returns (MockUniV2Pair p)
+    {
+        p = new MockUniV2Pair(tA, tB, rA, rB, 9975);
+        MockERC20(tA).mint(address(p), rA);
+        MockERC20(tB).mint(address(p), rB);
+    }
+
+    function _deployOpposingCyclePairs() internal returns (address[6] memory p) {
+        p[0] = address(_mkFundedV2Pair(address(usdt), address(tokenA), 100_000e18, 110_000e18));
+        p[1] = address(_mkFundedV2Pair(address(tokenA), address(tokenB), 100_000e18, 110_000e18));
+        p[2] = address(_mkFundedV2Pair(address(tokenB), address(usdt), 100_000e18, 110_000e18));
+        p[3] = address(_mkFundedV2Pair(address(usdt), address(tokenB), 100_000e18, 110_000e18));
+        p[4] = address(_mkFundedV2Pair(address(tokenB), address(tokenA), 100_000e18, 110_000e18));
+        p[5] = address(_mkFundedV2Pair(address(tokenA), address(usdt), 100_000e18, 110_000e18));
+    }
+
+    function _v2HopStep(address pool, address tIn, address tOut, bool inputInPool, uint16 shareBps, address recip)
+        internal
+        pure
+        returns (DagArbExecutor.DagStep memory)
+    {
+        return DagArbExecutor.DagStep({
+            pool: pool,
+            tokenIn: tIn,
+            tokenOut: tOut,
+            dexKind: 0,
+            inputInPool: inputInPool,
+            feeNumerator: 9975,
+            shareBps: shareBps,
+            recipient: recip,
+            extraData: ""
+        });
+    }
+
+    function test_MultiCycleDagOpposingIntermediateCyclesAndCapitalReuse() public {
+        // Standalone Cycle 1 & Cycle 2 baseline on identical initial pool reserves.
+        address[6] memory standalonePools = _deployOpposingCyclePairs();
+
+        DagArbExecutor.DagStep[] memory c1Steps = new DagArbExecutor.DagStep[](3);
+        c1Steps[0] = _v2HopStep(standalonePools[0], address(usdt), address(tokenA), false, 10000, standalonePools[1]);
+        c1Steps[1] = _v2HopStep(standalonePools[1], address(tokenA), address(tokenB), true, 10000, standalonePools[2]);
+        c1Steps[2] = _v2HopStep(standalonePools[2], address(tokenB), address(usdt), true, 10000, address(executor));
+        (uint256 prof1, uint256 gas1) = _execCompact(
+            executor,
+            DagArbExecutor.ArbParams(1, address(morpho), address(usdt), 1_000e18, 1, true, address(0), address(0), 0, c1Steps),
+            0
+        );
+
+        DagArbExecutor.DagStep[] memory c2Steps = new DagArbExecutor.DagStep[](3);
+        c2Steps[0] = _v2HopStep(standalonePools[3], address(usdt), address(tokenB), false, 10000, standalonePools[4]);
+        c2Steps[1] = _v2HopStep(standalonePools[4], address(tokenB), address(tokenA), true, 10000, standalonePools[5]);
+        c2Steps[2] = _v2HopStep(standalonePools[5], address(tokenA), address(usdt), true, 10000, address(executor));
+        (uint256 prof2, uint256 gas2) = _execCompact(
+            executor,
+            DagArbExecutor.ArbParams(1, address(morpho), address(usdt), 1_000e18, 1, true, address(0), address(0), 0, c2Steps),
+            0
+        );
+
+        // Execute both opposing intermediate-token cycles sequentially inside ONE compact V2 tx,
+        // borrowing 1,000e18 ONCE and recycling Cycle 1 USDT proceeds directly into Cycle 2.
+        address[6] memory combinedPools = _deployOpposingCyclePairs();
+        DagArbExecutor.DagStep[] memory mcSteps = new DagArbExecutor.DagStep[](6);
+        mcSteps[0] = _v2HopStep(combinedPools[0], address(usdt), address(tokenA), false, 10000, combinedPools[1]);
+        mcSteps[1] = _v2HopStep(combinedPools[1], address(tokenA), address(tokenB), true, 10000, combinedPools[2]);
+        mcSteps[2] = _v2HopStep(combinedPools[2], address(tokenB), address(usdt), true, 10000, address(executor));
+        mcSteps[3] = _v2HopStep(combinedPools[3], address(usdt), address(tokenB), false, 10000, combinedPools[4]);
+        mcSteps[4] = _v2HopStep(combinedPools[4], address(tokenB), address(tokenA), true, 10000, combinedPools[5]);
+        mcSteps[5] = _v2HopStep(combinedPools[5], address(tokenA), address(usdt), true, 10000, address(executor));
+
+        (uint256 multiProfit, uint256 multiGas) = _execCompact(
+            executor,
+            DagArbExecutor.ArbParams(1, address(morpho), address(usdt), 1_000e18, 1, true, address(0), address(0), 0, mcSteps),
+            0
+        );
+
+        require(multiProfit > prof1 + prof2, "MULTI_CYCLE_PROFIT_BELOW_SUM");
+        require(multiGas < gas1 + gas2, "MULTI_CYCLE_GAS_ABOVE_SUM");
+        require(tokenA.balanceOf(address(executor)) == 0, "TOKA_DUST_LEFT");
+        require(tokenB.balanceOf(address(executor)) == 0, "TOKB_DUST_LEFT");
+    }
+
+    function test_MultiCycleDagNestedIntermediateLoop() public {
+        address pIn = address(_mkFundedV2Pair(address(usdt), address(tokenA), 100_000e18, 110_000e18));
+        address pLoop1 = address(_mkFundedV2Pair(address(tokenA), address(tokenB), 100_000e18, 110_000e18));
+        address pLoop2 = address(_mkFundedV2Pair(address(tokenB), address(tokenA), 100_000e18, 110_000e18));
+        address pOut = address(_mkFundedV2Pair(address(tokenA), address(usdt), 100_000e18, 110_000e18));
+
+        // Inner loop takes 50% of intermediate tokenA, loops tokenA -> tokenB -> tokenA back to delta,
+        // and final exit drains 100% of combined remaining + loop tokenA back to USDT.
+        DagArbExecutor.DagStep[] memory steps = new DagArbExecutor.DagStep[](4);
+        steps[0] = _v2HopStep(pIn, address(usdt), address(tokenA), false, 10000, address(executor));
+        steps[1] = _v2HopStep(pLoop1, address(tokenA), address(tokenB), false, 5000, pLoop2);
+        steps[2] = _v2HopStep(pLoop2, address(tokenB), address(tokenA), true, 10000, address(executor));
+        steps[3] = _v2HopStep(pOut, address(tokenA), address(usdt), false, 10000, address(executor));
+
+        (uint256 netProfit,) = _execCompact(
+            executor,
+            DagArbExecutor.ArbParams(1, address(morpho), address(usdt), 1_000e18, 1, true, address(0), address(0), 0, steps),
+            0
+        );
+
+        require(netProfit > 200e18, "NESTED_LOOP_PROFIT_TOO_LOW");
+        require(tokenA.balanceOf(address(executor)) == 0, "NESTED_TOKA_DUST");
+        require(tokenB.balanceOf(address(executor)) == 0, "NESTED_TOKB_DUST");
+    }
 }
 
 contract MockTaxERC20 {

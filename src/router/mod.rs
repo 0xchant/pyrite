@@ -80,41 +80,38 @@ pub struct RouteCandidate {
     pub mermaid: String,
 }
 
-/// Compile directed acyclic flows into topological `DagStep[]` with relative remaining `shareBps`
-/// and safe Token-Hopping (`recipient = nextPool`, `inputInPool = true`).
-pub fn compile_dag_steps(
-    flows: &[DirectedFlow],
-    base_token: Address,
-    executor_addr: Address,
-) -> Option<Vec<DagStep>> {
-    if flows.is_empty() {
-        return None;
-    }
-
-    // Aggregate duplicate (pool, token_in, token_out) edges if any
-    let mut merged: Vec<DirectedFlow> = Vec::new();
-    let mut idx_map: HashMap<(Address, Address, Address), usize> = HashMap::new();
+/// Minimum initial `base_token` balance needed to execute `flows` sequentially in causal order
+/// while recycling returned `base_token` proceeds across sequential cycles.
+pub fn required_causal_borrow(flows: &[DirectedFlow], base_token: Address) -> f64 {
+    let mut cur = 0.0_f64;
+    let mut min_bal = 0.0_f64;
     for f in flows {
         if f.flow_in_human <= 0.0 {
             continue;
         }
-        let key = (f.pool, f.token_in, f.token_out);
-        if let Some(&i) = idx_map.get(&key) {
-            merged[i].flow_in_human += f.flow_in_human;
-            merged[i].flow_out_human += f.flow_out_human;
-        } else {
-            idx_map.insert(key, merged.len());
-            merged.push(f.clone());
+        if f.token_in == base_token {
+            cur -= f.flow_in_human;
+            min_bal = min_bal.min(cur);
+        }
+        if f.token_out == base_token {
+            cur += f.flow_out_human;
         }
     }
-    if merged.is_empty() {
-        return None;
-    }
+    (-min_bal).max(0.0)
+}
 
-    // Build topological order over intermediate tokens using virtual START (outgoing from base_token)
-    // and END (incoming to base_token).
+/// Collect intermediate tokens (`!= base_token`) and run Kahn's topological sort on intermediate edges.
+/// Returns `(inter_tokens, Some(topo_tokens))` (starting with `base_token`) when acyclic, or
+/// `(inter_tokens, None)` when the intermediate subgraph contains a cycle.
+fn topo_order_intermediate_tokens(
+    flows: &[DirectedFlow],
+    base_token: Address,
+) -> (HashSet<Address>, Option<Vec<Address>>) {
     let mut inter_tokens: HashSet<Address> = HashSet::new();
-    for f in &merged {
+    for f in flows {
+        if f.flow_in_human <= 0.0 {
+            continue;
+        }
         if f.token_in != base_token {
             inter_tokens.insert(f.token_in);
         }
@@ -125,8 +122,8 @@ pub fn compile_dag_steps(
 
     let mut in_deg: HashMap<Address, usize> = inter_tokens.iter().map(|&t| (t, 0)).collect();
     let mut adj: HashMap<Address, Vec<Address>> = HashMap::new();
-    for f in &merged {
-        if f.token_in != base_token && f.token_out != base_token {
+    for f in flows {
+        if f.flow_in_human > 0.0 && f.token_in != base_token && f.token_out != base_token {
             adj.entry(f.token_in).or_default().push(f.token_out);
             *in_deg.entry(f.token_out).or_insert(0) += 1;
         }
@@ -163,10 +160,195 @@ pub fn compile_dag_steps(
         }
     }
 
-    // Reject if intermediate subgraph has a cycle
     if visited != inter_tokens.len() {
+        (inter_tokens, None)
+    } else {
+        (inter_tokens, Some(topo_tokens))
+    }
+}
+
+#[inline]
+fn has_intermediate_cycle(flows: &[DirectedFlow], base_token: Address) -> bool {
+    topo_order_intermediate_tokens(flows, base_token).1.is_none()
+}
+
+fn unique_token_count(flows: &[DirectedFlow], base_token: Address) -> usize {
+    let mut toks: HashSet<Address> = HashSet::with_capacity(16);
+    toks.insert(base_token);
+    for f in flows {
+        if f.flow_in_human > 0.0 {
+            toks.insert(f.token_in);
+            toks.insert(f.token_out);
+        }
+    }
+    toks.len()
+}
+
+/// Compile sequential or nested Multi-Cycle-DAG flows (where the intermediate-token subgraph
+/// contains opposing or nested cycles) in causal execution order with capital reuse across cycles.
+fn compile_causal_multi_cycle_steps(
+    flows: &[DirectedFlow],
+    base_token: Address,
+    executor_addr: Address,
+) -> Option<Vec<DagStep>> {
+    let positive: Vec<DirectedFlow> = flows
+        .iter()
+        .filter(|f| f.flow_in_human > 0.0 && f.flow_out_human > 0.0)
+        .cloned()
+        .collect();
+    if positive.is_empty() || positive.len() > MAX_DAG_STEPS {
         return None;
     }
+    if unique_token_count(&positive, base_token) > 16 {
+        return None;
+    }
+
+    let init_base = required_causal_borrow(&positive, base_token);
+    if init_base <= 1e-12 || !init_base.is_finite() {
+        return None;
+    }
+
+    let mut bal: HashMap<Address, f64> = HashMap::new();
+    let mut max_seen: HashMap<Address, f64> = HashMap::new();
+    bal.insert(base_token, init_base);
+    max_seen.insert(base_token, init_base);
+
+    let mut bal_before_out: Vec<f64> = Vec::with_capacity(positive.len());
+    let mut steps: Vec<DagStep> = Vec::with_capacity(positive.len());
+
+    for (i, f) in positive.iter().enumerate() {
+        let cur_bal = bal.get(&f.token_in).copied().unwrap_or(0.0);
+        if cur_bal <= 1e-12 || !cur_bal.is_finite() {
+            return None;
+        }
+        let ratio = (f.flow_in_human / cur_bal).clamp(0.0, 1.0);
+        let share_bps = if f.token_in == base_token {
+            if ratio >= 0.9999 {
+                bal.insert(base_token, 0.0);
+                10_000u16
+            } else {
+                let bps = (ratio * 10_000.0).round().clamp(1.0, 9_999.0) as u16;
+                bal.insert(base_token, cur_bal * (1.0 - f64::from(bps) / 10_000.0));
+                bps
+            }
+        } else {
+            let next_consumer = positive[i + 1..]
+                .iter()
+                .position(|g| g.token_in == f.token_in)
+                .map(|d| i + 1 + d);
+            let next_producer = positive[i + 1..]
+                .iter()
+                .position(|g| g.token_out == f.token_in)
+                .map(|d| i + 1 + d);
+            let drain_all = match (next_consumer, next_producer) {
+                (None, _) => true,
+                // Draining before the next batch restarts prevents leftover intermediate dust.
+                (Some(nc), Some(np)) if np < nc && ratio >= 0.995 => true,
+                (Some(_), _) if ratio >= 0.9995 => true,
+                _ => false,
+            };
+            if drain_all {
+                bal.insert(f.token_in, 0.0);
+                10_000u16
+            } else {
+                let bps = (ratio * 10_000.0).round().clamp(1.0, 9_999.0) as u16;
+                bal.insert(f.token_in, cur_bal * (1.0 - f64::from(bps) / 10_000.0));
+                bps
+            }
+        };
+
+        let out_before = bal.get(&f.token_out).copied().unwrap_or(0.0);
+        bal_before_out.push(out_before);
+        let next_out = out_before + f.flow_out_human;
+        bal.insert(f.token_out, next_out);
+        let entry = max_seen.entry(f.token_out).or_insert(0.0);
+        if next_out > *entry {
+            *entry = next_out;
+        }
+
+        steps.push(DagStep {
+            pool: f.pool,
+            tokenIn: f.token_in,
+            tokenOut: f.token_out,
+            dexKind: f.dex_kind.as_u8(),
+            inputInPool: false,
+            feeNumerator: f.fee_num,
+            shareBps: share_bps,
+            recipient: executor_addr,
+            extraData: Bytes::new(),
+        });
+    }
+
+    // Reject if any non-base intermediate token remains stranded.
+    for (&tok, &rem) in &bal {
+        if tok == base_token {
+            continue;
+        }
+        let scale = max_seen.get(&tok).copied().unwrap_or(0.0).max(1.0);
+        if rem > 1e-6 * scale {
+            return None;
+        }
+    }
+
+    // Contiguous Token-Hopping pass when an intermediate output drains 100% into the very next step.
+    for i in 0..steps.len().saturating_sub(1) {
+        let tk = steps[i].tokenOut;
+        if tk != base_token
+            && bal_before_out[i] <= 1e-12
+            && steps[i + 1].tokenIn == tk
+            && steps[i + 1].shareBps == 10_000
+            && !steps[i + 1].inputInPool
+            && (steps[i + 1].dexKind == DexKind::UniV2.as_u8()
+                || steps[i + 1].dexKind == DexKind::Solidly.as_u8())
+            && steps[i].dexKind != DexKind::InfinityCl.as_u8()
+            && steps[i].dexKind != DexKind::UniV4.as_u8()
+            && steps[i].pool != steps[i + 1].pool
+        {
+            steps[i].recipient = steps[i + 1].pool;
+            steps[i + 1].inputInPool = true;
+        }
+    }
+
+    Some(steps)
+}
+
+/// Compile directed flows into topological `DagStep[]` (when acyclic) or causal Multi-Cycle-DAG
+/// `DagStep[]` (when intermediate tokens form sequential or nested cycles), with relative remaining
+/// `shareBps` and safe Token-Hopping (`recipient = nextPool`, `inputInPool = true`).
+pub fn compile_dag_steps(
+    flows: &[DirectedFlow],
+    base_token: Address,
+    executor_addr: Address,
+) -> Option<Vec<DagStep>> {
+    if flows.is_empty() {
+        return None;
+    }
+
+    // When the intermediate subgraph contains a cycle, preserve causal step order rather than
+    // globally merging across opposing or nested loops.
+    let mut merged: Vec<DirectedFlow> = Vec::new();
+    let mut idx_map: HashMap<(Address, Address, Address), usize> = HashMap::new();
+    for f in flows {
+        if f.flow_in_human <= 0.0 {
+            continue;
+        }
+        let key = (f.pool, f.token_in, f.token_out);
+        if let Some(&i) = idx_map.get(&key) {
+            merged[i].flow_in_human += f.flow_in_human;
+            merged[i].flow_out_human += f.flow_out_human;
+        } else {
+            idx_map.insert(key, merged.len());
+            merged.push(f.clone());
+        }
+    }
+    if merged.is_empty() {
+        return None;
+    }
+
+    let (inter_tokens, Some(topo_tokens)) = topo_order_intermediate_tokens(&merged, base_token)
+    else {
+        return compile_causal_multi_cycle_steps(flows, base_token, executor_addr);
+    };
 
     // Order flows by token_in topological rank, and calculate relative remaining shareBps
     let mut ordered: Vec<(DirectedFlow, u16)> = Vec::with_capacity(merged.len());
@@ -967,18 +1149,59 @@ pub fn solve_all_with_config(
     verified
 }
 
+/// Reorder a branch's positive flows into causal order from `base_token` back to `base_token`.
+fn canonicalize_branch_flows(
+    flows: &[DirectedFlow],
+    base_token: Address,
+) -> Option<Vec<DirectedFlow>> {
+    let positive: Vec<DirectedFlow> = flows
+        .iter()
+        .filter(|f| f.flow_in_human > 0.0 && f.flow_out_human > 0.0)
+        .cloned()
+        .collect();
+    if positive.is_empty() {
+        return None;
+    }
+    if let (_, Some(topo_tokens)) = topo_order_intermediate_tokens(&positive, base_token) {
+        let mut ordered = Vec::with_capacity(positive.len());
+        for tk in topo_tokens {
+            let mut out_edges: Vec<DirectedFlow> = positive
+                .iter()
+                .filter(|f| f.token_in == tk)
+                .cloned()
+                .collect();
+            out_edges.sort_by(|a, b| {
+                a.flow_in_human
+                    .partial_cmp(&b.flow_in_human)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            ordered.extend(out_edges);
+        }
+        return Some(ordered);
+    }
+    if compile_causal_multi_cycle_steps(&positive, base_token, Address::repeat_byte(0xEE)).is_some()
+    {
+        Some(positive)
+    } else {
+        None
+    }
+}
+
 /// Coalesce >= 2 independent/compatible positive-marginal branches anchored on the same base token
-/// into a single `<= 32`-step atomic DAG so one shared flash loan + 135k base gas unlocks
-/// multi-branch micro-dislocations that are unprofitable standalone.
+/// (including opposing intermediate-token Multi-Cycle-DAGs with recycled base capital), and splice
+/// profitable cross-base inner cycles into outer intermediate tokens into a single `<= 32`-step DAG.
 fn coalesce_multi_branch_dags(
     market: &MarketState,
     raw_all: &[RouteCandidate],
     min_profit_usd: f64,
 ) -> Vec<RouteCandidate> {
     let virtual_exec = Address::repeat_byte(0xEE);
-    let mut by_base: HashMap<Address, Vec<(f64, &RouteCandidate)>> = HashMap::new();
+    const MAX_COALESCED_STEPS: usize = 18;
 
-    const MAX_COALESCED_STEPS: usize = 14;
+    let mut clean_branches: Vec<(f64, &RouteCandidate, Vec<DirectedFlow>)> = Vec::new();
+    let mut by_base: HashMap<Address, Vec<(f64, &RouteCandidate, Vec<DirectedFlow>)>> =
+        HashMap::new();
+
     for c in raw_all {
         if c.flows.len() < 2 || c.flows.len() > MAX_COALESCED_STEPS {
             continue;
@@ -1007,15 +1230,25 @@ fn coalesce_multi_branch_dags(
         if !branch_clean {
             continue;
         }
-        let step_gas = estimate_flows_gas(&c.flows).saturating_sub(65_000);
+        let Some(canon_flows) = canonicalize_branch_flows(&c.flows, c.base_token) else {
+            continue;
+        };
+        let step_gas = estimate_flows_gas(&canon_flows).saturating_sub(65_000);
         let marg_gas_usd = market.estimate_gas_cost_usd(step_gas, 0);
         let marg_net = c.est_gross_profit_usd - marg_gas_usd;
         if marg_net > 0.0005 {
-            by_base.entry(c.base_token).or_default().push((marg_net, c));
+            clean_branches.push((marg_net, c, canon_flows.clone()));
+            by_base
+                .entry(c.base_token)
+                .or_default()
+                .push((marg_net, c, canon_flows));
         }
     }
 
     let mut out = Vec::new();
+
+    // Pass 1: Same-base Multi-Branch DAG & Sequential Multi-Cycle-DAG (supports shared intermediate
+    // tokens across opposing directions on disjoint pools, recycling base_token capital).
     for (base_token, mut group) in by_base {
         if group.len() < 2 {
             continue;
@@ -1032,43 +1265,42 @@ fn coalesce_multi_branch_dags(
             if used_branch_indices.contains(&seed_idx) {
                 continue;
             }
+            let mut selected: Vec<(&RouteCandidate, &[DirectedFlow])> = Vec::new();
+            let mut selected_pools: HashSet<Address> = HashSet::new();
             let mut packed_flows: Vec<DirectedFlow> = Vec::new();
             let mut merged_dir_usd: HashMap<(Address, Address, Address), f64> = HashMap::new();
             let mut non_hub_set: HashSet<Address> = HashSet::new();
             let mut sum_gross_usd = 0.0_f64;
             let mut sum_gross_h = 0.0_f64;
             let mut sum_borrow_h = 0.0_f64;
-            let mut branch_count = 0usize;
             let mut local_used: Vec<usize> = Vec::new();
 
             for cand_idx in seed_idx..group.len() {
                 if used_branch_indices.contains(&cand_idx) {
                     continue;
                 }
-                let (marg_net, c) = group[cand_idx];
-                if branch_count > 0 && marg_net <= 0.0005 {
+                let (marg_net, c, ref c_flows) = group[cand_idx];
+                if !selected.is_empty() && marg_net <= 0.0005 {
                     continue;
                 }
 
-                // Require strictly disjoint non-hub tokens/pools across coalesced branches;
-                // allow sharing a directed hub-to-hub edge only when depth > 10x combined flow.
+                // Allow opposing intermediate directions across disjoint pools; allow sharing a
+                // directed hub-to-hub edge only for acyclic combinations when depth > 10x flow.
                 let mut ok = true;
                 let mut new_dir_usd = merged_dir_usd.clone();
                 let mut cand_non_hub: HashSet<Address> = HashSet::new();
+                let mut shares_any_pool = false;
 
-                for f in &c.flows {
+                for f in c_flows {
                     if !market.is_hub_token(f.token_in) {
                         cand_non_hub.insert(f.token_in);
                     }
                     if !market.is_hub_token(f.token_out) {
                         cand_non_hub.insert(f.token_out);
                     }
-                }
-                if branch_count > 0 && !cand_non_hub.is_disjoint(&non_hub_set) {
-                    continue;
-                }
-
-                for f in &c.flows {
+                    if selected_pools.contains(&f.pool) {
+                        shares_any_pool = true;
+                    }
                     // Reject opposite direction on same pool
                     if new_dir_usd
                         .keys()
@@ -1103,12 +1335,48 @@ fn coalesce_multi_branch_dags(
                 }
                 let mut new_non_hub = non_hub_set.clone();
                 new_non_hub.extend(cand_non_hub);
-                if !ok || new_non_hub.len() > 24 || new_dir_usd.len() > MAX_COALESCED_STEPS {
+                if !ok || new_non_hub.len() > 24 {
                     continue;
                 }
 
-                let mut candidate_flows = packed_flows.clone();
-                candidate_flows.extend(c.flows.iter().cloned());
+                let mut trial_branches = selected.clone();
+                trial_branches.push((c, c_flows.as_slice()));
+                let mut trial_raw = packed_flows.clone();
+                trial_raw.extend(c_flows.iter().cloned());
+
+                let trial_has_cycle = has_intermediate_cycle(&trial_raw, base_token);
+                if trial_has_cycle && shares_any_pool {
+                    continue;
+                }
+                if !trial_has_cycle && new_dir_usd.len() > MAX_COALESCED_STEPS {
+                    continue;
+                }
+
+                let candidate_flows = if trial_has_cycle {
+                    // Run largest-borrow cycle first so steps[0].shareBps == 10000 and
+                    // subsequent cycles recycle base_token proceeds via minimal initial borrow.
+                    trial_branches.sort_by(|a, b| {
+                        b.0.borrow_human
+                            .partial_cmp(&a.0.borrow_human)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    let mut ordered = Vec::with_capacity(trial_raw.len());
+                    for (_, bf) in &trial_branches {
+                        ordered.extend((*bf).iter().cloned());
+                    }
+                    ordered
+                } else {
+                    trial_raw
+                };
+
+                if candidate_flows.len() > MAX_COALESCED_STEPS
+                    && (trial_has_cycle || new_dir_usd.len() > MAX_COALESCED_STEPS)
+                {
+                    continue;
+                }
+                if trial_has_cycle && unique_token_count(&candidate_flows, base_token) > 16 {
+                    continue;
+                }
                 let Some(steps) = compile_dag_steps(&candidate_flows, base_token, virtual_exec)
                 else {
                     continue;
@@ -1135,42 +1403,53 @@ fn coalesce_multi_branch_dags(
                 };
                 let added_steps = steps.len().saturating_sub(prev_steps_len);
                 let added_step_gas_usd = market.estimate_gas_cost_usd((added_steps as u64) * 95_000, 0);
-                if branch_count > 0 && c.est_gross_profit_usd <= added_step_gas_usd + 0.0003 {
+                if !selected.is_empty() && c.est_gross_profit_usd <= added_step_gas_usd + 0.0003 {
                     continue;
                 }
 
+                selected = trial_branches;
+                for f in c_flows {
+                    selected_pools.insert(f.pool);
+                }
                 packed_flows = candidate_flows;
                 merged_dir_usd = new_dir_usd;
                 non_hub_set = new_non_hub;
                 sum_gross_usd += c.est_gross_profit_usd;
                 sum_gross_h += c.est_gross_profit_human;
                 sum_borrow_h += c.borrow_human;
-                branch_count += 1;
                 local_used.push(cand_idx);
             }
 
-            if branch_count < 2 {
+            if selected.len() < 2 {
                 continue;
             }
-            // Merge duplicate `(pool, token_in, token_out)` entries cleanly before emitting RouteCandidate
-            let mut merged_flows: Vec<DirectedFlow> = Vec::new();
-            let mut f_idx_map: HashMap<(Address, Address, Address), usize> = HashMap::new();
-            for f in packed_flows {
-                let key = (f.pool, f.token_in, f.token_out);
-                if let Some(&i) = f_idx_map.get(&key) {
-                    merged_flows[i].flow_in_human += f.flow_in_human;
-                    merged_flows[i].flow_out_human += f.flow_out_human;
-                } else {
-                    f_idx_map.insert(key, merged_flows.len());
-                    merged_flows.push(f);
+            let is_multi_cycle = has_intermediate_cycle(&packed_flows, base_token);
+            let (final_flows, eff_borrow_h, strategy_prefix) = if is_multi_cycle {
+                let b_recycled = required_causal_borrow(&packed_flows, base_token).max(1e-12);
+                (packed_flows, b_recycled, "MultiCycleDAG")
+            } else {
+                // Merge duplicate `(pool, token_in, token_out)` entries cleanly before emitting DAG
+                let mut merged_flows: Vec<DirectedFlow> = Vec::new();
+                let mut f_idx_map: HashMap<(Address, Address, Address), usize> = HashMap::new();
+                for f in packed_flows {
+                    let key = (f.pool, f.token_in, f.token_out);
+                    if let Some(&i) = f_idx_map.get(&key) {
+                        merged_flows[i].flow_in_human += f.flow_in_human;
+                        merged_flows[i].flow_out_human += f.flow_out_human;
+                    } else {
+                        f_idx_map.insert(key, merged_flows.len());
+                        merged_flows.push(f);
+                    }
                 }
-            }
-            let Some(final_steps) = compile_dag_steps(&merged_flows, base_token, virtual_exec)
+                (merged_flows, sum_borrow_h, "DAG")
+            };
+
+            let Some(final_steps) = compile_dag_steps(&final_flows, base_token, virtual_exec)
             else {
                 continue;
             };
-            let used_pools: Vec<Address> = merged_flows.iter().map(|f| f.pool).collect();
-            let borrow_raw = human_to_u256(sum_borrow_h, market.token_decimals(base_token));
+            let used_pools: Vec<Address> = final_flows.iter().map(|f| f.pool).collect();
+            let borrow_raw = human_to_u256(eff_borrow_h, market.token_decimals(base_token));
             let Some(flash) = market.select_flash_source(base_token, borrow_raw, &used_pools)
             else {
                 continue;
@@ -1184,22 +1463,146 @@ fn coalesce_multi_branch_dags(
             for idx in local_used {
                 used_branch_indices.insert(idx);
             }
-            let mermaid = render_mermaid(market, base_token, &merged_flows);
+            let mermaid = render_mermaid(market, base_token, &final_flows);
             out.push(RouteCandidate {
-                strategy: format!("DAG({}steps)", final_steps.len()),
+                strategy: format!("{strategy_prefix}({}steps)", final_steps.len()),
                 base_token,
-                borrow_human: sum_borrow_h,
+                borrow_human: eff_borrow_h,
                 est_gross_profit_human: sum_gross_h,
                 est_gross_profit_usd: sum_gross_usd,
                 est_net_profit_usd: net_usd,
                 flash_mode: flash.flash_mode,
                 flash_source: flash.pool,
                 flash_fee_bps: flash.fee_bps,
-                flows: merged_flows,
+                flows: final_flows,
                 mermaid,
             });
         }
     }
+
+    // Pass 2: Cross-base nested intermediate-cycle splicing (outer passes through inner.base_token,
+    // splicing a disjoint profitable inner cycle before continuing back to outer.base_token).
+    if clean_branches.len() >= 2 {
+        let mut outer_list: Vec<&(f64, &RouteCandidate, Vec<DirectedFlow>)> = clean_branches
+            .iter()
+            .filter(|(_, c, flows)| {
+                flows.len() <= 8 && market.token_usd(c.base_token) > 0.0
+            })
+            .collect();
+        outer_list.sort_by(|a, b| {
+            b.1.est_net_profit_usd
+                .partial_cmp(&a.1.est_net_profit_usd)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        outer_list.truncate(8);
+
+        let mut inner_list: Vec<&(f64, &RouteCandidate, Vec<DirectedFlow>)> = clean_branches
+            .iter()
+            .filter(|(marg_net, c, flows)| {
+                *marg_net > 0.0005 && flows.len() <= 6 && c.borrow_human > 0.0
+            })
+            .collect();
+        inner_list.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        inner_list.truncate(12);
+
+        let mut emitted_spliced = 0usize;
+        'outer_loop: for (_, outer_cand, outer_flows) in outer_list {
+            let outer_pools: HashSet<Address> = outer_flows.iter().map(|f| f.pool).collect();
+            let Some(outer_base_usd) = Some(market.token_usd(outer_cand.base_token))
+                .filter(|&u| u > 0.0)
+            else {
+                continue;
+            };
+            for (_, inner_cand, inner_flows) in &inner_list {
+                if emitted_spliced >= 6 {
+                    break 'outer_loop;
+                }
+                if inner_cand.base_token == outer_cand.base_token
+                    || outer_flows.len() + inner_flows.len() > MAX_COALESCED_STEPS
+                {
+                    continue;
+                }
+                if inner_flows.iter().any(|f| outer_pools.contains(&f.pool)) {
+                    continue;
+                }
+                let Some(pos) = outer_flows.iter().position(|f| {
+                    f.token_out == inner_cand.base_token
+                        && f.flow_out_human >= inner_cand.borrow_human * 0.5
+                }) else {
+                    continue;
+                };
+
+                let scale = if inner_cand.borrow_human > outer_flows[pos].flow_out_human {
+                    outer_flows[pos].flow_out_human / inner_cand.borrow_human
+                } else {
+                    1.0
+                };
+                if scale <= 0.0 || !scale.is_finite() {
+                    continue;
+                }
+
+                let mut spliced = Vec::with_capacity(outer_flows.len() + inner_flows.len());
+                spliced.extend(outer_flows[..=pos].iter().cloned());
+                for f in inner_flows {
+                    let mut sf = f.clone();
+                    sf.flow_in_human *= scale;
+                    sf.flow_out_human *= scale;
+                    spliced.push(sf);
+                }
+                spliced.extend(outer_flows[pos + 1..].iter().cloned());
+
+                if unique_token_count(&spliced, outer_cand.base_token) > 16 {
+                    continue;
+                }
+                let Some(final_steps) =
+                    compile_dag_steps(&spliced, outer_cand.base_token, virtual_exec)
+                else {
+                    continue;
+                };
+                if final_steps.len() > MAX_COALESCED_STEPS {
+                    continue;
+                }
+
+                let eff_borrow_h = required_causal_borrow(&spliced, outer_cand.base_token);
+                if eff_borrow_h <= 1e-12 || !eff_borrow_h.is_finite() {
+                    continue;
+                }
+                let used_pools: Vec<Address> = spliced.iter().map(|f| f.pool).collect();
+                let borrow_raw =
+                    human_to_u256(eff_borrow_h, market.token_decimals(outer_cand.base_token));
+                let Some(flash) =
+                    market.select_flash_source(outer_cand.base_token, borrow_raw, &used_pools)
+                else {
+                    continue;
+                };
+                let gross_usd =
+                    outer_cand.est_gross_profit_usd + inner_cand.est_gross_profit_usd * scale;
+                let gross_h = gross_usd / outer_base_usd;
+                let est_gas = estimate_steps_gas(&final_steps);
+                let gas_usd = market.estimate_gas_cost_usd(est_gas, 0);
+                let net_usd = gross_usd - gas_usd;
+                if net_usd < min_profit_usd || net_usd <= outer_cand.est_net_profit_usd + 0.0003 {
+                    continue;
+                }
+                let mermaid = render_mermaid(market, outer_cand.base_token, &spliced);
+                out.push(RouteCandidate {
+                    strategy: format!("MultiCycleDAG({}steps)", final_steps.len()),
+                    base_token: outer_cand.base_token,
+                    borrow_human: eff_borrow_h,
+                    est_gross_profit_human: gross_h,
+                    est_gross_profit_usd: gross_usd,
+                    est_net_profit_usd: net_usd,
+                    flash_mode: flash.flash_mode,
+                    flash_source: flash.pool,
+                    flash_fee_bps: flash.fee_bps,
+                    flows: spliced,
+                    mermaid,
+                });
+                emitted_spliced += 1;
+            }
+        }
+    }
+
     out
 }
 
@@ -2499,5 +2902,386 @@ mod tests {
         assert_eq!(compact[167], 0x45);
         assert_eq!(compact[189], 1);
         assert_eq!(&compact[193..196], &[0xff, 0xff, 0xc4]);
+    }
+
+    fn mk_v2_dir_pool(
+        market: &mut MarketState,
+        addr: Address,
+        t_in: Address,
+        t_out: Address,
+        r_in_human: u128,
+        r_out_human: u128,
+        fee_num: u16,
+    ) {
+        let scale18 = U256::from(10u128.pow(18));
+        let (t0, t1, r0, r1) = if t_in < t_out {
+            (t_in, t_out, U256::from(r_in_human) * scale18, U256::from(r_out_human) * scale18)
+        } else {
+            (t_out, t_in, U256::from(r_out_human) * scale18, U256::from(r_in_human) * scale18)
+        };
+        let depth = (r_in_human as f64) * market.token_usd(t_in).max(1.0)
+            + (r_out_human as f64) * market.token_usd(t_out).max(1.0);
+        market.insert_pool(PoolState {
+            address: addr,
+            factory_name: "PancakeV2".into(),
+            dex_kind: DexKind::UniV2,
+            token0: t0,
+            token1: t1,
+            dec0: 18,
+            dec1: 18,
+            fee_num,
+            fee_ppm: (10_000u32.saturating_sub(fee_num as u32)) * 100,
+            extra_tax_ppm: 0,
+            stable: false,
+            r0_raw: r0,
+            r1_raw: r1,
+            sqrt_price_x96: U256::ZERO,
+            liquidity: 0,
+            tick: 0,
+            tick_spacing: 0,
+            allow_multi_tick: false,
+            is_hub_0: market.is_hub_token(t0),
+            is_hub_1: market.is_hub_token(t1),
+            cached_depth_usd: depth,
+            last_updated_block: market.last_block,
+            v4_key: None,
+            metric: None,
+            balancer: None,
+        });
+    }
+
+    fn setup_bsc_test_market() -> (MarketState, Address, Address, Address) {
+        let cfg = load_chain_config("bsc").unwrap();
+        let wbnb = cfg.wrapped_native;
+        let usdt = cfg.usd_anchor;
+        let usdc = cfg.hub_tokens[2].address;
+        assert!(wbnb != usdt && wbnb != usdc && usdt != usdc);
+        let mut market = MarketState::new(cfg);
+        market.last_block = 5_000;
+        market.gas_price_wei = 100_000_000; // 0.1 gwei BSC
+        market.native_usd = 600.0;
+        for (addr, usd) in [(wbnb, 600.0), (usdt, 1.0), (usdc, 1.0)] {
+            market.tokens.insert(
+                addr,
+                crate::amm::TokenMeta {
+                    address: addr,
+                    symbol: String::new(),
+                    decimals: 18,
+                    approx_usd: usd,
+                },
+            );
+        }
+        for fp in &mut market.flash_pools {
+            fp.1 = U256::from(1_000_000u128) * U256::from(10u128.pow(18));
+        }
+        (market, wbnb, usdt, usdc)
+    }
+
+    fn flow_v2(
+        pool: Address,
+        token_in: Address,
+        token_out: Address,
+        flow_in_human: f64,
+        flow_out_human: f64,
+    ) -> DirectedFlow {
+        DirectedFlow {
+            pool,
+            label: "PancakeV2".into(),
+            token_in,
+            token_out,
+            dex_kind: DexKind::UniV2,
+            fee_num: 9975,
+            flow_in_human,
+            flow_out_human,
+        }
+    }
+
+    #[test]
+    fn test_multi_cycle_dag_opposing_intermediate_cycles_and_capital_reuse() {
+        let (mut market, wbnb, usdt, usdc) = setup_bsc_test_market();
+        let exec = Address::repeat_byte(0xEE);
+
+        let p1 = Address::repeat_byte(0x31);
+        let p2 = Address::repeat_byte(0x32);
+        let p3 = Address::repeat_byte(0x33);
+        let p4 = Address::repeat_byte(0x34);
+        let p5 = Address::repeat_byte(0x35);
+        let p6 = Address::repeat_byte(0x36);
+
+        // Cycle 1: WBNB -> USDT -> USDC -> WBNB (~1.0 WBNB -> ~1.16 WBNB)
+        mk_v2_dir_pool(&mut market, p1, wbnb, usdt, 100, 64_000, 9975);
+        mk_v2_dir_pool(&mut market, p2, usdt, usdc, 60_000, 65_000, 9975);
+        mk_v2_dir_pool(&mut market, p3, usdc, wbnb, 60_000, 108, 9975);
+
+        // Cycle 2 (opposing intermediate edge USDC -> USDT): WBNB -> USDC -> USDT -> WBNB
+        mk_v2_dir_pool(&mut market, p4, wbnb, usdc, 100, 64_000, 9975);
+        mk_v2_dir_pool(&mut market, p5, usdc, usdt, 60_000, 65_000, 9975);
+        mk_v2_dir_pool(&mut market, p6, usdt, wbnb, 60_000, 108, 9975);
+
+        let flows_c1 = vec![
+            flow_v2(p1, wbnb, usdt, 1.0, 632.0),
+            flow_v2(p2, usdt, usdc, 632.0, 675.0),
+            flow_v2(p3, usdc, wbnb, 675.0, 1.19),
+        ];
+        let flows_c2 = vec![
+            flow_v2(p4, wbnb, usdc, 0.8, 506.0),
+            flow_v2(p5, usdc, usdt, 506.0, 542.0),
+            flow_v2(p6, usdt, wbnb, 542.0, 0.96),
+        ];
+        let mut combined = flows_c1.clone();
+        combined.extend(flows_c2);
+
+        let borrow_h = required_causal_borrow(&combined, wbnb);
+        assert!((borrow_h - 1.0).abs() < 1e-12, "expected recycled borrow=1.0, got {borrow_h}");
+
+        let steps = compile_dag_steps(&combined, wbnb, exec)
+            .expect("opposing intermediate cycles must compile sequentially");
+        assert_eq!(steps.len(), 6);
+        assert_eq!(steps[0].shareBps, 10_000);
+        assert!(steps[1].inputInPool);
+        assert!(steps[2].inputInPool);
+        assert!(steps[3].shareBps < 10_000, "Cycle 2 should take partial WBNB share");
+        assert!(steps[4].inputInPool);
+        assert!(steps[5].inputInPool);
+
+        let borrow_raw = human_to_u256(borrow_h, 18);
+        let steps_c1 = compile_dag_steps(&flows_c1, wbnb, exec).unwrap();
+        let (_, gross1, net1) = replay_dag_steps(&market, wbnb, &steps_c1, borrow_raw, 0.0, exec).unwrap();
+        let (_, gross_both, net_both) =
+            replay_dag_steps(&market, wbnb, &steps, borrow_raw, 0.0, exec).unwrap();
+        assert!(gross_both > gross1 * 1.4 && net_both > net1, "net_both={net_both} vs net1={net1}");
+
+        let moolah = market.flash_pools[0].0.pool;
+        let params = ArbParams {
+            flashMode: 1,
+            flashSource: moolah,
+            baseToken: wbnb,
+            borrowAmount: borrow_raw,
+            minNetProfit: U256::ONE,
+            payoutToOwner: true,
+            wrappedNative: wbnb,
+            bribeRecipient: Address::ZERO,
+            bribeBps: 0,
+            steps,
+        };
+        assert!(encode_compact_arb(&params, exec).is_ok());
+    }
+
+    #[test]
+    fn test_multi_cycle_dag_nested_intermediate_loop() {
+        let (mut market, wbnb, usdt, _) = setup_bsc_test_market();
+        let exec = Address::repeat_byte(0xEE);
+        let tok_a = Address::repeat_byte(0x61);
+        let tok_b = Address::repeat_byte(0x62);
+        for tok in [tok_a, tok_b] {
+            market.tokens.insert(
+                tok,
+                crate::amm::TokenMeta {
+                    address: tok,
+                    symbol: String::new(),
+                    decimals: 18,
+                    approx_usd: 1.0,
+                },
+            );
+        }
+
+        let p_in = Address::repeat_byte(0x41);
+        let p_l1 = Address::repeat_byte(0x42);
+        let p_l2 = Address::repeat_byte(0x43);
+        let p_l3 = Address::repeat_byte(0x44);
+        let p_out = Address::repeat_byte(0x45);
+
+        mk_v2_dir_pool(&mut market, p_in, wbnb, usdt, 100, 62_000, 9975);
+        mk_v2_dir_pool(&mut market, p_l1, usdt, tok_a, 50_000, 56_000, 9975);
+        mk_v2_dir_pool(&mut market, p_l2, tok_a, tok_b, 50_000, 56_000, 9975);
+        mk_v2_dir_pool(&mut market, p_l3, tok_b, usdt, 50_000, 56_000, 9975);
+        mk_v2_dir_pool(&mut market, p_out, usdt, wbnb, 60_000, 105, 9975);
+
+        let borrow_raw = human_to_u256(1.0, 18);
+        // Variant A: 100% of intermediate USDT traverses inner loop A->B->USDT before exiting.
+        let full_loop = vec![
+            flow_v2(p_in, wbnb, usdt, 1.0, 612.0),
+            flow_v2(p_l1, usdt, tok_a, 612.0, 675.0),
+            flow_v2(p_l2, tok_a, tok_b, 675.0, 743.0),
+            flow_v2(p_l3, tok_b, usdt, 743.0, 818.0),
+            flow_v2(p_out, usdt, wbnb, 818.0, 1.40),
+        ];
+        let steps_full = compile_dag_steps(&full_loop, wbnb, exec)
+            .expect("full nested intermediate loop must compile");
+        assert_eq!(steps_full.len(), 5);
+        assert_eq!(steps_full[1].shareBps, 10_000);
+        assert_eq!(steps_full[4].shareBps, 10_000);
+        assert!(steps_full[1].inputInPool && steps_full[4].inputInPool);
+        let (_, _, net_full) = replay_dag_steps(&market, wbnb, &steps_full, borrow_raw, 0.0, exec)
+            .expect("full nested loop replay succeeds");
+        assert!(net_full > 100.0);
+
+        // Variant B: 50% of intermediate USDT enters inner loop, returns to executor delta[USDT],
+        // and final exit drains 100% (existing + loop proceeds) back to WBNB.
+        let half_loop = vec![
+            flow_v2(p_in, wbnb, usdt, 1.0, 612.0),
+            flow_v2(p_l1, usdt, tok_a, 306.0, 340.0),
+            flow_v2(p_l2, tok_a, tok_b, 340.0, 377.0),
+            flow_v2(p_l3, tok_b, usdt, 377.0, 417.0),
+            flow_v2(p_out, usdt, wbnb, 723.0, 1.24),
+        ];
+        let steps_half = compile_dag_steps(&half_loop, wbnb, exec)
+            .expect("partial nested intermediate loop must compile");
+        assert_eq!(steps_half.len(), 5);
+        assert_eq!(steps_half[1].shareBps, 5_000);
+        assert_eq!(steps_half[4].shareBps, 10_000);
+        assert!(!steps_half[4].inputInPool);
+        let (_, _, net_half) = replay_dag_steps(&market, wbnb, &steps_half, borrow_raw, 0.0, exec)
+            .expect("partial nested loop replay succeeds");
+        assert!(net_half > 50.0);
+
+        let params = ArbParams {
+            flashMode: 1,
+            flashSource: market.flash_pools[0].0.pool,
+            baseToken: wbnb,
+            borrowAmount: borrow_raw,
+            minNetProfit: U256::ONE,
+            payoutToOwner: true,
+            wrappedNative: wbnb,
+            bribeRecipient: Address::ZERO,
+            bribeBps: 0,
+            steps: steps_half,
+        };
+        assert!(encode_compact_arb(&params, exec).is_ok());
+    }
+
+    #[test]
+    fn test_coalesce_multi_cycle_dag_opposing_and_nested() {
+        let (mut market, wbnb, usdt, usdc) = setup_bsc_test_market();
+        let moolah = market.flash_pools[0].0.pool;
+        let tok_a = Address::repeat_byte(0x71);
+        let tok_b = Address::repeat_byte(0x72);
+        for tok in [tok_a, tok_b] {
+            market.tokens.insert(
+                tok,
+                crate::amm::TokenMeta {
+                    address: tok,
+                    symbol: String::new(),
+                    decimals: 18,
+                    approx_usd: 1.0,
+                },
+            );
+        }
+
+        // Part A pools: two opposing intermediate-direction cycles on WBNB
+        let (p1, p2, p3) = (Address::repeat_byte(0x81), Address::repeat_byte(0x82), Address::repeat_byte(0x83));
+        let (p4, p5, p6) = (Address::repeat_byte(0x84), Address::repeat_byte(0x85), Address::repeat_byte(0x86));
+        mk_v2_dir_pool(&mut market, p1, wbnb, usdt, 100, 64_000, 9975);
+        mk_v2_dir_pool(&mut market, p2, usdt, usdc, 60_000, 65_000, 9975);
+        mk_v2_dir_pool(&mut market, p3, usdc, wbnb, 60_000, 108, 9975);
+        mk_v2_dir_pool(&mut market, p4, wbnb, usdc, 100, 64_000, 9975);
+        mk_v2_dir_pool(&mut market, p5, usdc, usdt, 60_000, 65_000, 9975);
+        mk_v2_dir_pool(&mut market, p6, usdt, wbnb, 60_000, 108, 9975);
+
+        let cand_c1 = RouteCandidate {
+            strategy: "Cyclic(3hop)".into(),
+            base_token: wbnb,
+            borrow_human: 1.0,
+            est_gross_profit_human: 0.16,
+            est_gross_profit_usd: 96.0,
+            est_net_profit_usd: 95.9,
+            flash_mode: 1,
+            flash_source: moolah,
+            flash_fee_bps: 0.0,
+            flows: vec![
+                flow_v2(p1, wbnb, usdt, 1.0, 632.0),
+                flow_v2(p2, usdt, usdc, 632.0, 675.0),
+                flow_v2(p3, usdc, wbnb, 675.0, 1.16),
+            ],
+            mermaid: String::new(),
+        };
+        let cand_c2 = RouteCandidate {
+            strategy: "Cyclic(3hop)".into(),
+            base_token: wbnb,
+            borrow_human: 0.8,
+            est_gross_profit_human: 0.12,
+            est_gross_profit_usd: 72.0,
+            est_net_profit_usd: 71.9,
+            flash_mode: 1,
+            flash_source: moolah,
+            flash_fee_bps: 0.0,
+            flows: vec![
+                flow_v2(p4, wbnb, usdc, 0.8, 506.0),
+                flow_v2(p5, usdc, usdt, 506.0, 542.0),
+                flow_v2(p6, usdt, wbnb, 542.0, 0.92),
+            ],
+            mermaid: String::new(),
+        };
+
+        let coalesced_opposing = coalesce_multi_branch_dags(&market, &[cand_c1.clone(), cand_c2], 0.01);
+        let mc_opposing = coalesced_opposing
+            .iter()
+            .find(|c| c.strategy == "MultiCycleDAG(6steps)")
+            .expect("expected MultiCycleDAG(6steps) from opposing cycles");
+        assert!((mc_opposing.borrow_human - 1.0).abs() < 1e-12);
+        let verified_opp = verify_and_refine_candidate(&market, mc_opposing.clone(), 0.01)
+            .expect("opposing MultiCycleDAG must pass exact U256 verification");
+        assert!(verified_opp.est_net_profit_usd > cand_c1.est_net_profit_usd);
+
+        // Part B: Outer WBNB->USDT->WBNB + Inner USDT->TOKA->TOKB->USDT -> MultiCycleDAG(5steps)
+        let p_out1 = Address::repeat_byte(0x91);
+        let p_out2 = Address::repeat_byte(0x92);
+        let p_in1 = Address::repeat_byte(0x93);
+        let p_in2 = Address::repeat_byte(0x94);
+        let p_in3 = Address::repeat_byte(0x95);
+        mk_v2_dir_pool(&mut market, p_out1, wbnb, usdt, 100, 62_000, 9975);
+        mk_v2_dir_pool(&mut market, p_out2, usdt, wbnb, 60_000, 103, 9975);
+        mk_v2_dir_pool(&mut market, p_in1, usdt, tok_a, 50_000, 56_000, 9975);
+        mk_v2_dir_pool(&mut market, p_in2, tok_a, tok_b, 50_000, 56_000, 9975);
+        mk_v2_dir_pool(&mut market, p_in3, tok_b, usdt, 50_000, 56_000, 9975);
+
+        let outer = RouteCandidate {
+            strategy: "Cyclic(2hop)".into(),
+            base_token: wbnb,
+            borrow_human: 1.0,
+            est_gross_profit_human: 0.04,
+            est_gross_profit_usd: 24.0,
+            est_net_profit_usd: 23.9,
+            flash_mode: 1,
+            flash_source: moolah,
+            flash_fee_bps: 0.0,
+            flows: vec![
+                flow_v2(p_out1, wbnb, usdt, 1.0, 612.0),
+                flow_v2(p_out2, usdt, wbnb, 612.0, 1.04),
+            ],
+            mermaid: String::new(),
+        };
+        let inner = RouteCandidate {
+            strategy: "Cyclic(3hop)".into(),
+            base_token: usdt,
+            borrow_human: 300.0,
+            est_gross_profit_human: 50.0,
+            est_gross_profit_usd: 50.0,
+            est_net_profit_usd: 49.9,
+            flash_mode: 1,
+            flash_source: moolah,
+            flash_fee_bps: 0.0,
+            flows: vec![
+                flow_v2(p_in1, usdt, tok_a, 300.0, 333.0),
+                flow_v2(p_in2, tok_a, tok_b, 333.0, 369.0),
+                flow_v2(p_in3, tok_b, usdt, 369.0, 350.0),
+            ],
+            mermaid: String::new(),
+        };
+
+        let verified_outer = verify_and_refine_candidate(&market, outer.clone(), 0.01).unwrap();
+        let coalesced_nested = coalesce_multi_branch_dags(&market, &[outer, inner], 0.01);
+        let mc_nested = coalesced_nested
+            .iter()
+            .find(|c| c.strategy == "MultiCycleDAG(5steps)")
+            .expect("expected MultiCycleDAG(5steps) from nested splice");
+        let verified_nested = verify_and_refine_candidate(&market, mc_nested.clone(), 0.01)
+            .expect("nested MultiCycleDAG must pass exact U256 verification");
+        assert!(
+            verified_nested.est_net_profit_usd > verified_outer.est_net_profit_usd,
+            "nested net {} should exceed outer net {}",
+            verified_nested.est_net_profit_usd,
+            verified_outer.est_net_profit_usd
+        );
     }
 }
